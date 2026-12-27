@@ -1,0 +1,300 @@
+I recommend starting with **one repository, 100 issues and three prediction tasks** before expanding to a large-scale dataset.
+
+I've created two files in your repository to get started:
+
+- [COLLECTION_PLAN.md](./prepare_data/github_triage/COLLECTION_PLAN.md) — Detailed data collection and research plan.
+- [openings.sql](./prepare_data/github_triage/openings.sql) — BigQuery query for extracting original issue descriptions from GH Archive.
+
+## 1. Overall pipeline
+
+We will combine two data sources.
+
+```text
+         GH Archive                    GitHub REST API
+              │                               │
+       Issue opened                    Historical events
+              │                               │
+       Original title                  Labels applied
+       Original body                   Labels removed
+       Creation time                   Event timestamps
+              │                               │
+              └──────────────┬────────────────┘
+                             │
+                   Join by issue ID
+                             │
+                    Data validation
+                             │
+                  Multi-task dataset
+                             │
+                    Kev fine-tuning
+                             │
+                  GitHub triage assistant
+```
+
+## 2. Phase 1 — Select repositories
+
+Start with Python open-source projects because they provide a relatively consistent technical domain.
+
+| Repository | Pilot target | Research purpose |
+|---|---:|---|
+| pandas-dev/pandas | 1,000 | Initial development |
+| scikit-learn/scikit-learn | 1,000 | Same-domain transfer |
+| numpy/numpy | 1,000 | Same-domain transfer |
+| pytorch/pytorch | 1,000 | More complex triage |
+| microsoft/vscode | 1,000 | Cross-domain generalization |
+
+These are proposed collection targets, subject to label availability and API costs.
+
+**Start with pandas exclusively.**
+
+## 3. Phase 2 — Extract original issues
+
+There are three possible collection methods.
+
+| Method | Advantages | Limitations |
+|---|---|---|
+| GitHub REST API | Easy to implement | Current, potentially edited text |
+| GH Archive hourly files | Historical event snapshots | Large downloads |
+| GH Archive BigQuery | Historical snapshots and SQL filtering | Query costs and cloud setup |
+
+**I recommend BigQuery.**
+
+[GH Archive](https://www.gharchive.org/) maintains public daily, monthly and yearly BigQuery tables containing historical GitHub activity.
+
+### Step 1 — Open BigQuery
+
+1. Visit [Google BigQuery](https://console.cloud.google.com/bigquery).
+2. Create or select a Google Cloud project.
+3. Open the SQL editor.
+4. Paste the query from [openings.sql](./prepare_data/github_triage/openings.sql).
+5. Check the estimated data processed and configure a maximum bytes billed limit before executing.
+
+### Step 2 — Run a one-day extraction
+
+The query I prepared starts with March 3, 2025.
+
+A simplified version is:
+
+```sql
+SELECT
+    repo.name AS repository,
+    JSON_VALUE(payload, '$.issue.number') AS issue_number,
+    JSON_VALUE(payload, '$.issue.title') AS title,
+    JSON_VALUE(payload, '$.issue.body') AS body,
+    JSON_VALUE(payload, '$.issue.created_at') AS opened_at
+FROM `githubarchive.day.20250303`
+WHERE type = 'IssuesEvent'
+  AND repo.name = 'pandas-dev/pandas'
+  AND JSON_VALUE(payload, '$.action') = 'opened'
+```
+
+The full query also retrieves identifiers, initial labels and timestamps for validation.
+
+### Step 3 — Validate against existing results
+
+We already collected ten pandas issues through the REST API. These provide a convenient validation sample.
+
+Compare:
+
+| Issue | Archived title | Current title | Body changed? |
+|---|---|---|---|
+| #61033 | To extract | Available | To determine |
+| #61036 | To extract | Available | To determine |
+| #61037 | To extract | Available | To determine |
+
+This lets us investigate both historical coverage and potential data leakage.
+
+## 4. Phase 3 — Collect historical decisions
+
+For every issue, retrieve its historical events using the [GitHub Issue Events API](https://docs.github.com/en/rest/issues/events).
+
+For example:
+
+```text
+GET /repos/pandas-dev/pandas/issues/61033/events
+```
+
+We already have the collection function in [helpers.py](./prepare_data/github_triage/helpers.py).
+
+Collect these event types:
+
+| Event | Potential research use |
+|---|---|
+| `labeled` | Classification supervision |
+| `unlabeled` | Decision revisions |
+| `assigned` | Developer routing |
+| `closed` | Resolution prediction |
+| `reopened` | Resolution quality |
+| `milestoned` | Release planning |
+
+Initially, focus on label application and removal.
+
+## 5. Phase 4 — Define multi-task learning objectives
+
+I would eventually construct three families of tasks.
+
+### Task family A — Issue understanding
+
+| Question | Target |
+|---|---|
+| Will this receive a bug label? | Binary |
+| Will this receive an enhancement label? | Binary |
+| Will this receive a documentation label? | Binary |
+
+### Task family B — Action recommendation
+
+| Question | Target |
+|---|---|
+| Will additional information be requested? | Binary |
+| Will this be identified as a duplicate? | Binary |
+| Will this receive a priority label? | Binary |
+| Will someone be assigned? | Binary |
+
+### Task family C — Outcome prediction
+
+| Question | Target |
+|---|---|
+| Will this issue close within seven days? | Binary |
+| Will this issue close within 30 days? | Binary |
+| How long will resolution take? | Ordinal or survival outcome |
+
+The exact mapping will depend on each repository's practices.
+
+For the first experiment, use only **Bug, Enhancement and Needs Info**, which we have already observed in our pilot.
+
+## 6. Phase 5 — Construct the dataset
+
+I recommend the following directory structure.
+
+```text
+data/github_triage/
+├── raw/
+│   ├── openings.parquet
+│   ├── label_events.parquet
+│   └── issue_events.parquet
+│
+├── processed/
+│   ├── issues.parquet
+│   ├── targets.parquet
+│   └── label_mapping.yaml
+│
+├── kev/
+│   ├── train.jsonl
+│   ├── validation.jsonl
+│   └── test.jsonl
+│
+└── audit/
+    ├── missing_issues.parquet
+    ├── edited_issues.parquet
+    └── collection_statistics.json
+```
+
+### Example processed dataset
+
+| Issue | Original text | Bug | Enhancement | Needs Info |
+|---|---|---:|---:|---:|
+| 001 | CSV parser crashes… | 1 | 0 | 1 |
+| 002 | Add support for… | 0 | 1 | 0 |
+| 003 | Unexpected merge result… | 1 | 0 | 0 |
+| 004 | Application crashes… | — | — | — |
+
+Illustrative rows. Missing supervision must be distinguished from observed negative outcomes.
+
+## 7. Phase 6 — Prevent data leakage
+
+This is essential for a credible research paper.
+
+| Information | Include as model input? |
+|---|---|
+| Original issue title | Yes |
+| Original issue description | Yes |
+| Original error traceback | Yes |
+| Original code snippets | Yes |
+| Maintainer comments | No |
+| Subsequent edits | No |
+| Applied labels | No |
+| Final issue status | No |
+| Resolution time | No |
+
+There is another interesting research challenge. Many repositories have issue titles such as:
+
+```text
+BUG: DataFrame merge fails
+ENH: Add support for new data types
+DOC: Incorrect documentation
+```
+
+A model could achieve apparently excellent performance simply by reading these prefixes.
+
+We should therefore compare:
+
+- Original text.
+- Text with issue-type prefixes removed.
+- Text with template headings removed.
+- A simple keyword-based classification baseline.
+
+## 8. Phase 7 — Experimental design
+
+### Training and testing
+
+Use chronological splits with seven-day gaps between periods to prevent overlapping label windows.
+
+| Split | Approximate proportion |
+|---|---:|
+| Training | 70% |
+| Validation | 15% |
+| Testing | 15% |
+
+### Models
+
+| Model | Research question |
+|---|---|
+| Majority baseline | How imbalanced are the labels? |
+| Keyword classifier | How much information comes from templates? |
+| TF-IDF + Logistic Regression | Is semantic reasoning necessary? |
+| Zero-shot Kev | What does Kev already understand? |
+| Single-task Kev | How much does domain adaptation help? |
+| Multi-task Kev | Does shared supervision improve performance? |
+| Cross-repository Kev | Can decision knowledge transfer? |
+
+### Evaluation metrics
+
+- Precision and recall
+- Macro F1
+- Average precision
+- Brier score
+- Calibration
+- False recommendations per 100 issues
+
+## 9. Proposed development roadmap
+
+| Phase | Deliverable | Proposed scale |
+|---|---|---:|
+| 1 | Validate historical opening events | 10 issues |
+| 2 | Build historical collection pipeline | 100 issues |
+| 3 | Analyze label distributions and quality | 1,000 issues |
+| 4 | Establish zero-shot Kev baseline | 1,000 issues |
+| 5 | Fine-tune single-task and multi-task models | 1,000–5,000 issues |
+| 6 | Evaluate cross-repository transfer | 5 repositories |
+| 7 | Develop interactive triage application | Live demonstration |
+
+## 10. What we should do first
+
+Our immediate objective should be to establish whether GH Archive reliably provides original issue descriptions for the ten pandas issues we already collected.
+
+**Current progress**
+
+- ✅ GitHub REST API collector implemented.
+- ✅ Ten real pandas issues collected.
+- ✅ Historical label extraction implemented.
+- ✅ Kev-compatible pilot dataset generated.
+- ✅ GH Archive BigQuery extraction query prepared.
+- ✅ Detailed collection plan written.
+- ⬜ Validate historical opening snapshots.
+- ⬜ Build combined historical dataset.
+- ⬜ Run zero-shot Kev evaluation.
+- ⬜ Fine-tune multi-task Kev.
+
+The BigQuery query has been prepared but has not been executed or validated against live results. No large-scale collection or training has been launched.
+
+The next milestone is a **validated 100-issue historical dataset**, which will establish whether this approach is suitable for the larger research project.
